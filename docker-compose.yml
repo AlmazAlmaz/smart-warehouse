@@ -1,0 +1,316 @@
+name: smart-warehouse
+
+x-cassandra-env: &cassandra-env
+  CASSANDRA_CLUSTER_NAME: warehouse
+  CASSANDRA_DC: dc1
+  CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+  # two seeds: any single node can be restarted while the other seed is alive
+  CASSANDRA_SEEDS: 172.30.60.11,172.30.60.12
+  CASSANDRA_NUM_TOKENS: 16
+  # three nodes have to fit into one laptop
+  MAX_HEAP_SIZE: 512M
+  HEAP_NEWSIZE: 128M
+  # a small local cluster does not need the default 30 s ring delay
+  JVM_EXTRA_OPTS: -Dcassandra.ring_delay_ms=10000 -Dcassandra.skip_wait_for_gossip_to_settle=0
+
+x-cassandra: &cassandra
+  image: cassandra:5.0.6
+  stop_grace_period: 60s
+  restart: unless-stopped
+  ulimits:
+    memlock: -1
+    nofile: {soft: 100000, hard: 100000}
+  healthcheck:
+    # the native port opens only after the node has joined the ring
+    test: [CMD-SHELL, "cqlsh -e 'SELECT now() FROM system.local' >/dev/null 2>&1"]
+    interval: 20s
+    timeout: 15s
+    retries: 15
+    start_period: 180s
+    start_interval: 5s
+
+x-consumer-env: &consumer-env
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  KAFKA_TOPIC: warehouse-events
+  KAFKA_DLQ_TOPIC: warehouse-events-dlq
+  KAFKA_GROUP_ID: warehouse-state-consumer
+  SCHEMA_REGISTRY_URL: http://schema-registry:8081
+  CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+  CASSANDRA_DC: dc1
+  CASSANDRA_KEYSPACE: warehouse
+  CASSANDRA_WRITE_CONSISTENCY: ${CASSANDRA_WRITE_CONSISTENCY:-QUORUM}
+  CASSANDRA_READ_CONSISTENCY: ${CASSANDRA_READ_CONSISTENCY:-QUORUM}
+
+services:
+  # ---------------------------------------------------------------- Kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: kafka
+    hostname: kafka
+    environment:
+      CLUSTER_ID: NkU4RjBCQzE1OTYxNEU5Rk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: [CMD-SHELL, "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 20s
+      retries: 20
+      start_period: 60s
+      start_interval: 5s
+    restart: unless-stopped
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.8.0
+    entrypoint: [/bin/bash, /scripts/init-topics.sh]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      TOPIC: warehouse-events
+      DLQ_TOPIC: warehouse-events-dlq
+      PARTITIONS: 3
+    volumes:
+      - ./kafka/init-topics.sh:/scripts/init-topics.sh:ro
+    depends_on:
+      kafka: {condition: service_healthy}
+    restart: "no"
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.8.0
+    hostname: schema-registry
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: backward
+      SCHEMA_REGISTRY_HEAP_OPTS: -Xms128m -Xmx256m
+    ports:
+      - "8081:8081"
+    depends_on:
+      kafka: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, "curl -fsS http://localhost:8081/subjects >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+      start_interval: 3s
+    restart: unless-stopped
+
+  schema-init:
+    build:
+      context: .
+      dockerfile: wms/Dockerfile
+    command: [python, -m, app.register_schemas]
+    environment:
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      KAFKA_TOPIC: warehouse-events
+    depends_on:
+      schema-registry: {condition: service_healthy}
+    restart: "no"
+
+  # ---------------------------------------------------------------- Cassandra: 3 nodes, one data center, three racks
+  # Nodes join one by one: two nodes must not bootstrap at the same time.
+  # Fixed addresses: a node keeps its identity in the ring after any restart.
+  cassandra-1:
+    <<: *cassandra
+    container_name: cassandra-1
+    hostname: cassandra-1
+    environment: {<<: *cassandra-env, CASSANDRA_RACK: rack1}
+    volumes: ["cassandra-1-data:/var/lib/cassandra"]
+    networks: {default: {ipv4_address: 172.30.60.11}}
+
+  cassandra-2:
+    <<: *cassandra
+    container_name: cassandra-2
+    hostname: cassandra-2
+    environment: {<<: *cassandra-env, CASSANDRA_RACK: rack2}
+    volumes: ["cassandra-2-data:/var/lib/cassandra"]
+    networks: {default: {ipv4_address: 172.30.60.12}}
+    depends_on:
+      cassandra-1: {condition: service_healthy}
+
+  cassandra-3:
+    <<: *cassandra
+    container_name: cassandra-3
+    hostname: cassandra-3
+    environment: {<<: *cassandra-env, CASSANDRA_RACK: rack3}
+    volumes: ["cassandra-3-data:/var/lib/cassandra"]
+    networks: {default: {ipv4_address: 172.30.60.13}}
+    depends_on:
+      cassandra-2: {condition: service_healthy}
+
+  cassandra-migrations:
+    image: cassandra:5.0.6
+    entrypoint: [/bin/bash, /scripts/migrate.sh]
+    environment:
+      CASSANDRA_HOST: cassandra-1
+    volumes:
+      - ./cassandra/migrate.sh:/scripts/migrate.sh:ro
+      - ./cassandra/migrations:/migrations:ro
+    depends_on:
+      cassandra-1: {condition: service_healthy}
+      cassandra-2: {condition: service_healthy}
+      cassandra-3: {condition: service_healthy}
+    restart: "no"
+
+  # ---------------------------------------------------------------- WMS Service (producer)
+  wms:
+    build:
+      context: .
+      dockerfile: wms/Dockerfile
+    container_name: wms
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: warehouse-events
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      GENERATOR_ENABLED: "true"
+      GENERATOR_EVENTS_PER_SECOND: 2
+    ports:
+      - "8000:8000"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      schema-init: {condition: service_completed_successfully}
+      # WMS does not need the consumer to work; only the first start is ordered, otherwise the generator
+      # piles up a backlog (and a false lag alert) while the Cassandra ring is being formed
+      consumer: {condition: service_healthy}
+    healthcheck: &python-healthcheck
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=8)"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
+      start_interval: 2s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Consumer Service
+  consumer:
+    build:
+      context: ./consumer
+    container_name: consumer
+    environment:
+      <<: *consumer-env
+    ports:
+      - "8001:8000"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+      schema-init: {condition: service_completed_successfully}
+      cassandra-migrations: {condition: service_completed_successfully}
+    healthcheck: *python-healthcheck
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # consumer_lag from outside the consumer: keeps working when the consumer is stopped
+  lag-exporter:
+    build:
+      context: ./consumer
+    command: [python, -m, app.lag_exporter]
+    environment:
+      <<: *consumer-env
+    ports:
+      - "8002:8000"
+    depends_on:
+      kafka-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      retries: 6
+      start_period: 30s
+      start_interval: 2s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Monitoring
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      # no ConsumerDown alert while the stack is starting
+      consumer: {condition: service_healthy}
+      lag-exporter: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, "wget -qO- http://127.0.0.1:9090/-/ready >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+      start_interval: 2s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/warehouse.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      prometheus: {condition: service_healthy}
+    healthcheck:
+      test: [CMD-SHELL, "wget -qO- http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+      start_interval: 3s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Tests: docker compose run --rm tests
+  tests:
+    build:
+      context: .
+      dockerfile: tests/Dockerfile
+    profiles: [test]
+    environment:
+      <<: *consumer-env
+      WMS_URL: http://wms:8000
+      CONSUMER_URL: http://consumer:8000
+      LAG_EXPORTER_URL: http://lag-exporter:8000
+      PROMETHEUS_URL: http://prometheus:9090
+    depends_on:
+      wms: {condition: service_healthy}
+      consumer: {condition: service_healthy}
+      lag-exporter: {condition: service_healthy}
+      prometheus: {condition: service_healthy}
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.60.0/24
+          # dynamic addresses come from the upper half and never take the addresses of the Cassandra nodes
+          ip_range: 172.30.60.128/25
+
+volumes:
+  kafka-data:
+  cassandra-1-data:
+  cassandra-2-data:
+  cassandra-3-data:
+  prometheus-data:

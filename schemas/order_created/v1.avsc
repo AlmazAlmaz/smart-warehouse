@@ -1,0 +1,58 @@
+{
+  "type": "record",
+  "name": "OrderCreated",
+  "namespace": "warehouse.events",
+  "fields": [
+    {
+      "name": "event_id",
+      "type": "string",
+      "doc": "UUID, idempotency key"
+    },
+    {
+      "name": "event_type",
+      "type": "string",
+      "default": "ORDER_CREATED"
+    },
+    {
+      "name": "timestamp",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      },
+      "doc": "time of the warehouse operation, UTC"
+    },
+    {
+      "name": "order_id",
+      "type": "string"
+    },
+    {
+      "name": "items",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "OrderItem",
+          "fields": [
+            {
+              "name": "product_id",
+              "type": "string"
+            },
+            {
+              "name": "quantity",
+              "type": "int"
+            },
+            {
+              "name": "zone_id",
+              "type": [
+                "null",
+                "string"
+              ],
+              "default": null,
+              "doc": "null: the consumer allocates zones itself"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "type": "record",
+  "name": "OrderCompleted",
+  "namespace": "warehouse.events",
+  "fields": [
+    {
+      "name": "event_id",
+      "type": "string",
+      "doc": "UUID, idempotency key"
+    },
+    {
+      "name": "event_type",
+      "type": "string",
+      "default": "ORDER_COMPLETED"
+    },
+    {
+      "name": "timestamp",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      },
+      "doc": "time of the warehouse operation, UTC"
+    },
+    {
+      "name": "order_id",
+      "type": "string"
+    }
+  ]
+}

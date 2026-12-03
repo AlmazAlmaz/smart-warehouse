@@ -1,0 +1,35 @@
+groups:
+  - name: warehouse-consumer
+    rules:
+      # consumer_lag comes from the consumer and from lag-exporter; max() merges the two sources into one series
+      - alert: ConsumerLagHigh
+        expr: sum(max by (topic, partition) (consumer_lag)) > 20
+        for: 10s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer lag is {{ $value }} messages (threshold 20)"
+          description: The consumer is stopped, waits for Cassandra or does not keep up with the stream.
+
+      - alert: ConsumerDown
+        expr: up{job="consumer"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: Consumer Service does not answer
+
+      # without a quorum the read of the state fails first and the write is not even attempted: both are counted
+      - alert: CassandraErrors
+        expr: sum(increase(cassandra_write_errors_total[1m])) + sum(increase(cassandra_read_errors_total[1m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: The consumer cannot read or write Cassandra
+
+      - alert: EventsInDLQ
+        expr: sum(increase(events_dlq_total[5m])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "Events were sent to warehouse-events-dlq during the last 5 minutes"
